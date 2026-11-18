@@ -32,13 +32,14 @@
 -- A version mismatch rebuilds the state from scratch.
 
 function data()
-	local VERSION = "0.6.0"
+	local VERSION = "0.6.1"
 	local STATE_VERSION = 7       -- 2: histories carry `first`; 3: income rings `inc` (0.2.0); 5: pools + maintainedBy (0.3.0); 6/7: flat summaries, buckets packed into strings (0.3.1)
 	local MAX_FAILS = 10          -- consecutive failed steps before the state is rebuilt
 	local SAMPLE_MS = 3000       -- game time between samples (8.5 ms per sample at 364 vehicles: state get 2.8, classify 2.8, set 2.9)
 	local SWEEP_MS = 60000       -- game time between sweeps of rings keyed by lines / buildings
 	local PERF_LOG_MS = 300000   -- game time between perf log lines
 	local pendingSet = nil       -- set time of this thread's previous sample, not yet summed
+	local gateMode = nil         -- "boundary" (gameTime0 decides) or "state" (fallback: state read every update)
 	local luaMs = 0              -- time inside cost_history (add + window) of the current sample
 	local LOG_PREFIX = "[kampfmoehre_running_costs] "
 
@@ -404,10 +405,24 @@ function data()
 		return string.format("state %d tables / %d values (%s)", t, n, table.concat(parts, ", "))
 	end
 
+	-- true in the one update per SAMPLE_MS window that crosses a multiple of SAMPLE_MS (gameTime0 = game time of
+	-- the previous update), nil when gameTime0 is unusable (then every update reads the state as before). Reading
+	-- the state first and comparing tSample cost a full state copy on EVERY update (≈ 6 ms at 510 vehicles, ~30 ms
+	-- per second at ~5 updates/s, three quarters of the mod's cost; found with TF3 Perf Monitor 2026-11-18).
+	-- Pure game time decides, so no thread needs to know what the others did.
+	local function crossesSampleBoundary(gt)
+		local ok, now, prev = pcall(function() return gt.gameTime, gt.gameTime0 end)
+		if not ok or type(now) ~= "number" or type(prev) ~= "number" or prev >= now then return nil end
+		return math.floor(now / SAMPLE_MS) ~= math.floor(prev / SAMPLE_MS)
+	end
+
 	local function step(state)
 		local gt = api.engine.getComponent(api.engine.util.getWorld(), api.type.ComponentType.GAME_TIME)
 		local now = gt and gt.gameTime
 		if type(now) ~= "number" then return end
+		local due = crossesSampleBoundary(gt)
+		if due == false then return end
+		gateMode = due and "boundary" or "state"
 		local clock = api.type.Clock.new()
 		local s = state:get()
 		local tGet = clock:getTime() / 1000
@@ -420,7 +435,8 @@ function data()
 			log("v" .. VERSION .. " sampler started (fresh state) at gameTime=" .. now)
 			return
 		end
-		if now - s.tSample < SAMPLE_MS then return end
+		-- boundary updates sit at the update grid, not exactly SAMPLE_MS apart: only guard against a double sample
+		if now - s.tSample < (due and SAMPLE_MS / 2 or SAMPLE_MS) then return end
 		-- after a long pause one sample must not fill more than one bucket
 		local dtMs = math.min(now - s.tSample, history.BUCKET_MS)
 		s.tSample = now
@@ -468,8 +484,8 @@ function data()
 			local n, setN = math.max(1, perf.n or 1), math.max(1, perf.setN or 1)
 			local meanGet, meanCls, meanSet = perf.get / n, perf.cls / n, perf.set / setN
 			local pi = s.poolInfo or {}
-			log(string.format("perf: mean of %d samples %.2f ms (state get %.2f, classify %.2f of which history %.2f, state set %.2f), last %.2f ms, %d vehicles (%d aircraft, %d ships), %d buildings, %d pool entries (%d stored), %d income records consumed since the last line; %s",
-				n, meanGet + meanCls + meanSet, meanGet, meanCls, (perf.lua or 0) / n, meanSet, ms, count, pi.air or 0, pi.water or 0, pi.buildings or 0, pi.entries or 0, s.poolStored or 0, s.incItems or 0, stateSizes(s)))
+			log(string.format("perf: mean of %d samples %.2f ms (state get %.2f, classify %.2f of which history %.2f, state set %.2f), last %.2f ms, gate %s, %d vehicles (%d aircraft, %d ships), %d buildings, %d pool entries (%d stored), %d income records consumed since the last line; %s",
+				n, meanGet + meanCls + meanSet, meanGet, meanCls, (perf.lua or 0) / n, meanSet, ms, tostring(gateMode), count, pi.air or 0, pi.water or 0, pi.buildings or 0, pi.entries or 0, s.poolStored or 0, s.incItems or 0, stateSizes(s)))
 			perf.lastMs, perf.n, perf.get, perf.cls, perf.lua, perf.set, perf.setN = ms, 0, 0, 0, 0, 0, 0
 			s.incItems = 0
 			state:set(s)   -- the reset sums and counters (a second copy, once per PERF_LOG_MS)

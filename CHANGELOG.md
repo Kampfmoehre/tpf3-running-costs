@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-11-18)
 
+- Sampler: only the update whose game time crosses a 3 s mark (`GAME_TIME.gameTime0` → `gameTime`) reads the
+  state; before, every simulation update copied the whole state just to compare the last sample time (≈ 6 ms
+  per copy at 510 vehicles, ~30 ms per second of play, three quarters of the mod's cost; seen with a locally
+  patched TF3 Game Performance Monitor, the mod's own perf line only timed the samples). Falls back to the old
+  check if `gameTime0` is unusable; the perf line names the mode (`gate boundary` / `gate state`).
 - Finance tab: the player check runs only for the finance window (after the tab-list check), the km cells
   reuse the amount cell (a tracks/roads amount below 0.50 € now shows "–" like the other cells), comment on
   the key-recording assumption of the tab wrappers. Review follow-ups of 0.6.0, no visible change otherwise.
