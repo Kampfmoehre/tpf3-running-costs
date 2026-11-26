@@ -239,6 +239,29 @@ function M.window(h, nowMs, windowMs, factorOf, yearMs, keys)
 	return out
 end
 
+-- the Summary the GUI shows for a vehicle (0.6.2): window() over its
+-- history at atMs (the sampler's last sample time) plus first = the
+-- history's first sample (the income table starts there). The sampler used
+-- to compute and store this for every vehicle on every sample; now the GUI
+-- computes it for the vehicles it shows. h == nil -> the empty summary.
+function M.summaryOf(h, atMs, yearMs, factorOf, keys)
+	local out = M.window(h, atMs, yearMs, factorOf, yearMs, keys)
+	out.first = h and h.first or nil
+	return out
+end
+
+-- true when a periodic per-entity check last done at lastMs is due at nowMs
+-- (0.6.2). Each id gets its own phase inside the period, so entities first
+-- checked in the same sample (all of them after a load) do not stay in step
+-- and come due together every period (510 TRANSPORT_VEHICLE copies in one
+-- sample every 60 s). Due at the first phase mark after lastMs, i.e. at most
+-- one period after it; never checked or time stepped back = due.
+function M.phasedDue(lastMs, nowMs, periodMs, id)
+	if lastMs == nil or nowMs < lastMs then return true end
+	local phase = ((tonumber(id) or 0) * 2654435761) % periodMs
+	return math.floor((nowMs + phase) / periodMs) ~= math.floor((lastMs + phase) / periodMs)
+end
+
 -- maintenance pools (0.3.0). Every depot / maintenance building charges 25 %
 -- of the running-cost rate of each vehicle it lists, per second listed, also
 -- at condition 1.0 (measured 2026-10-30). Not a bucket ring: on the big save
@@ -473,50 +496,93 @@ function M.bufferAdd(buf, ringKey, key, tMs, base, ok)
 	if buf.since == nil or tMs < buf.since then buf.since = tMs end
 end
 
--- appends the buffer's entries to the queue as records { rk, key, t, n, base,
--- ok, q } under ids "<tag>-<n>" (tag unique per Lua state), empties the
--- buffer; returns the number of records added
+-- A queue entry is ONE string per batch (0.6.2): "<at>|<rk>,<key>,<t>,<n>,<base>,<ok>,<q>|…"
+-- (at = append time, rk = vehicle id or "L<line>", key = cargo type). Both
+-- scripts copy this state per element on every get/set; a record table of
+-- 0.6.1 cost 9 elements with string keys, ~4 records per batch, so a batch
+-- is ~36 elements as tables and 1 as a string.
+local function num(v)
+	return string.format("%.17g", v or 0)
+end
+
+-- appends the buffer's entries to the queue as one entry under the id
+-- "<tag>-<n>" (tag unique per Lua state), empties the buffer; returns the
+-- number of records added
 function M.queueAppend(queue, buf, tag, nowMs)
 	if buf == nil or buf.items == 0 then return 0 end
-	buf.seq = buf.seq or 0
-	local added = 0
+	buf.seq = (buf.seq or 0) + 1
+	local parts = { num(nowMs) }
 	for rk, perRing in pairs(buf.byRing) do
 		for __, perBucket in pairs(perRing) do
 			for key, e in pairs(perBucket) do
-				buf.seq = buf.seq + 1
-				queue[tag .. "-" .. buf.seq] = { rk = rk, key = key, t = e.t, n = e.n, base = e.base, ok = e.ok, q = e.q, at = nowMs }
-				added = added + 1
+				parts[#parts + 1] = tostring(rk) .. "," .. num(key) .. "," .. num(e.t) .. "," .. num(e.n) .. ","
+					.. num(e.base) .. "," .. num(e.ok) .. "," .. num(e.q)
 			end
 		end
 	end
+	queue[tag .. "-" .. buf.seq] = table.concat(parts, "|")
 	buf.items, buf.since, buf.batches, buf.byRing = 0, nil, 0, {}
-	return added
+	return #parts - 1
 end
 
--- drops records appended more than maxAgeMs before nowMs
+-- append time of a queue entry (a packed batch or a 0.6.1 record table), or nil
+local function entryAt(entry)
+	if type(entry) == "string" then return tonumber(string.match(entry, "^([^|]*)")) end
+	if type(entry) == "table" then return entry.at or entry.t end
+	return nil
+end
+
+-- a queue entry -> at, { { rk, key, t, n, base, ok, q }, … } (a 0.6.1 record
+-- table is one record); nil for anything else
+function M.queueEntry(entry)
+	if type(entry) == "table" then return entryAt(entry), { entry } end
+	if type(entry) ~= "string" then return nil, {} end
+	local recs = {}
+	local at = nil
+	for part in string.gmatch(entry, "[^|]+") do
+		if at == nil then
+			at = tonumber(part) or 0
+		else
+			local rk, key, t, n, base, ok, q = string.match(part, "^([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*)$")
+			if rk then
+				recs[#recs + 1] = { rk = tonumber(rk) or rk, key = tonumber(key), t = tonumber(t), n = tonumber(n) or 0,
+					base = tonumber(base) or 0, ok = tonumber(ok) or 0, q = tonumber(q) or 0 }
+			end
+		end
+	end
+	return at, recs
+end
+
+-- drops entries appended more than maxAgeMs before nowMs
 function M.queueTrim(queue, nowMs, maxAgeMs)
-	for id, rec in pairs(queue) do
-		if type(rec) ~= "table" or (rec.at or rec.t or 0) < nowMs - maxAgeMs then queue[id] = nil end
+	for id, entry in pairs(queue) do
+		local at = entryAt(entry)
+		if at == nil or at < nowMs - maxAgeMs then queue[id] = nil end
 	end
 end
 
 M.SEEN_MS = 60000   -- how long consumed ids are remembered (> the collector's trim age)
 
--- moves every record not yet in `seen` into rings[rec.rk] (created when
--- missing); remembers the ids with their time and forgets ids older than
--- SEEN_MS; returns the number of records consumed
+-- moves the records of every entry not yet in `seen` into rings[rec.rk]
+-- (created when missing); remembers the entry ids with their time and
+-- forgets ids older than SEEN_MS; returns the number of records consumed
 function M.queueConsume(queue, rings, seen, nowMs)
 	local n = 0
-	for id, rec in pairs(queue or {}) do
-		if type(rec) == "table" and seen[id] == nil then
-			local ring = rings[rec.rk]
-			if ring == nil then
-				ring = M.newRing(nowMs)
-				rings[rec.rk] = ring
+	for id, entry in pairs(queue or {}) do
+		if seen[id] == nil then
+			local __, recs = M.queueEntry(entry)
+			for __2, rec in ipairs(recs) do
+				if rec.rk ~= nil then
+					local ring = rings[rec.rk]
+					if ring == nil then
+						ring = M.newRing(nowMs)
+						rings[rec.rk] = ring
+					end
+					M.addIncomeCounts(ring, rec.t or nowMs, rec.key, rec.n, rec.base, rec.ok, rec.q)
+					n = n + 1
+				end
 			end
-			M.addIncomeCounts(ring, rec.t or nowMs, rec.key, rec.n, rec.base, rec.ok, rec.q)
 			seen[id] = nowMs
-			n = n + 1
 		end
 	end
 	for id, t in pairs(seen) do

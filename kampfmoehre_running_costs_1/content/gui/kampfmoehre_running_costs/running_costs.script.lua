@@ -22,7 +22,7 @@
 -- live values) and fee_rows.lua (maintenance card), all unit-tested with luajit.
 
 function data()
-	local VERSION = "0.6.1"
+	local VERSION = "0.6.2"
 	local SAMPLE_S = 2     -- seconds between reads of the sampler state / table refreshes
 	local LOG_PREFIX = "[kampfmoehre_running_costs] "
 	local GS_NAME = "kampfmoehre_running_costs_1::/running_costs/running_costs.gs"
@@ -127,11 +127,10 @@ function data()
 	end
 	local function resolveGsEntity() return resolveEntity(GS_NAME, "running_costs.gs") end
 
-	-- Summaries are read per vehicle through the native state
-	-- (state_native:findPath({"summary", v}):asTable()), so a window with a few
-	-- vehicles does not copy the whole state (13 buckets × every vehicle);
-	-- if that API is not available the whole state is copied once per
-	-- SAMPLE_S and shared by all windows.
+	-- Histories are read per vehicle through the native state
+	-- (state_native:findPath({"v", v}):asTable()), so a window with a few
+	-- vehicles does not copy the whole state; if that API is not available
+	-- the whole state is copied once per SAMPLE_S and shared by all windows.
 	local readPathLogged = false
 	local function logReadPath(text)
 		if not readPathLogged then
@@ -287,54 +286,83 @@ function data()
 		return cost_rows.mergeIncome(list)
 	end
 
+	-- Summaries (0.6.2): the sampler no longer stores them; they are computed
+	-- here from the vehicle's history (state v[vehicle]) at the sampler's last
+	-- sample time (state tSample), exactly as the sampler did before
+	-- (cost_history.summaryOf). hold[vehicle] = 1 (the holding class) is read by isHolding only.
+	local CLASS_KEYS = {}
+	for i, cl in ipairs(classes.CLASSES) do CLASS_KEYS[i] = cl.key end
+
 	-- nil = untested, true/false after the first attempt that reached a state
 	local nativeWorks = nil
-	-- -> table (summary), false (state present, no entry for v), "nostate"
-	--    (the script has no state yet), nil (findPath/asTable failed)
-	local function nativeSummary(gs, v)
-		local ok, w = pcall(function()
+	-- one native path -> table (asTable) or plain value, false (no entry),
+	-- "nostate" (the script has no state yet), nil (findPath/asTable failed)
+	local function nativePath(gs, path)
+		local ok, r = pcall(function()
 			local native = gs.state_native
 			if native == nil then return "nostate" end
-			local nv = native:findPath({ "summary", v })
+			local nv = native:findPath(path)
 			if nv == nil then return false end
+			local t = type(nv)
+			if t == "number" or t == "boolean" or t == "string" then return nv end
 			return nv:asTable()
 		end)
 		if not ok then return nil end
-		return w
+		return r
 	end
 
-	local cache = { time = nil, all = nil }
-	local function copiedSummaries()
+	-- the sampler's last sample time, read once per game time (all vehicles of
+	-- one refresh share it); the GUI's game time when unknown
+	local atCache = { time = nil, at = nil }
+	local function nativeSampleTime(gs)
 		local now = gameTime()
-		if cache.time ~= nil and now - cache.time < SAMPLE_S * 1000 and now >= cache.time then
-			return cache.all
+		if atCache.time ~= now then
+			local at = nativePath(gs, { "tSample" })
+			atCache.time, atCache.at = now, (type(at) == "number") and at or now
 		end
-		local all = nil
+		return atCache.at
+	end
+
+	-- fallback without a usable findPath: the parts of a whole-state copy, once per SAMPLE_S
+	local copy = { time = nil, v = nil, at = nil, hold = nil }
+	local function copiedState()
+		local now = gameTime()
+		if copy.time ~= nil and now - copy.time < SAMPLE_S * 1000 and now >= copy.time then
+			return copy
+		end
+		copy.time, copy.v, copy.at, copy.hold = now, nil, nil, nil
 		local gs = gsComponent()
 		if gs then
 			local okS, st = pcall(function() return gs.state end)
-			if okS and type(st) == "table" and type(st.summary) == "table" then all = st.summary end
+			if okS and type(st) == "table" then
+				copy.v = type(st.v) == "table" and st.v or nil
+				copy.at = type(st.tSample) == "number" and st.tSample or nil
+				copy.hold = type(st.hold) == "table" and st.hold or nil
+			end
 		end
-		cache.time, cache.all = now, all
-		return all
+		return copy
 	end
 
-	-- Summary of one vehicle or nil; gs = the GAME_SCRIPT component (fetched
-	-- once per table refresh by the caller, may be nil)
+	local function buildSummary(h, at)
+		return cost_history.summaryOf(h, at, yearMs(), classes.factor, CLASS_KEYS)
+	end
+
+	-- Summary of one vehicle or nil (not sampled yet); gs = the GAME_SCRIPT
+	-- component (fetched once per table refresh by the caller, may be nil)
 	local function summaryOf(gs, v)
 		if nativeWorks ~= false then
 			if gs then
-				local w = nativeSummary(gs, v)
-				if type(w) == "table" then
+				local h = nativePath(gs, { "v", v })
+				if type(h) == "table" then
 					if nativeWorks == nil then logReadPath("state_native:findPath per vehicle") end
 					nativeWorks = true
-					return cost_history.inflateSummary(w)
-				elseif w == false then
-					-- the state exists but has no entry for this vehicle (yet)
+					return buildSummary(h, nativeSampleTime(gs))
+				elseif h == false then
+					-- the state exists but has no history for this vehicle (yet)
 					if nativeWorks == nil then logReadPath("state_native:findPath per vehicle") end
 					nativeWorks = true
 					return nil
-				elseif w == "nostate" then
+				elseif h == "nostate" then
 					return nil   -- nothing sampled yet; decide later
 				end
 				-- findPath/asTable threw: this build has no usable native path
@@ -342,9 +370,24 @@ function data()
 				logReadPath("a copy of the whole state (findPath/asTable unavailable)")
 			end
 		end
-		local all = copiedSummaries()
-		if not all then return nil end
-		return cost_history.inflateSummary(all[v] or all[tostring(v)])
+		local c = copiedState()
+		if not c.v then return nil end
+		local h = c.v[v] or c.v[tostring(v)]
+		if type(h) ~= "table" then return nil end
+		return buildSummary(h, c.at or gameTime())
+	end
+
+	-- the sampler's holding flag only (live row), without building a summary
+	local function isHolding(gs, v)
+		if nativeWorks ~= false and gs then
+			local r = nativePath(gs, { "hold", v })
+			if r ~= nil then return r == 1 end
+		end
+		if nativeWorks == false then
+			local c = copiedState()
+			return c.hold ~= nil and (c.hold[v] or c.hold[tostring(v)]) == 1
+		end
+		return false
 	end
 
 	local function lineVehicles(line)
@@ -359,11 +402,14 @@ function data()
 
 	-- The table -----------------------------------------------------------------
 
+	local summaryTimingLogs = 5   -- log the time of the summaries of the first N refreshes with >= 10 vehicles (0.6.2)
+
 	-- p = { vehicles = {entity}? , line = entity? }
 	local function tableData(p)
 		local vehicles = p.line and lineVehicles(p.line) or (p.vehicles or {})
 		local list, names, byIndex = {}, {}, {}
 		local gs = gsComponent()
+		local clock = (summaryTimingLogs > 0 and #vehicles >= 10) and api.type.Clock.new() or nil
 		for i, v in ipairs(vehicles) do
 			local w = summaryOf(gs, v)
 			if w then
@@ -371,6 +417,10 @@ function data()
 				names[#names + 1] = { v = v, cov = w.cov or 0 }
 				byIndex[i] = w
 			end
+		end
+		if clock then
+			summaryTimingLogs = summaryTimingLogs - 1
+			log.message(LOG_PREFIX .. string.format("summaries: %d vehicles in %.2f ms", #vehicles, clock:getTime() / 1000))
 		end
 		local T = cost_rows.build(list, classes)
 		T.booked = nil
@@ -627,9 +677,7 @@ function data()
 		elseif key == "driving" then
 			-- holding (0.4.0) is decided by the sampler (episode memory); its
 			-- summary is at most one sample old
-			local gs = gsComponent()
-			local w = gs and summaryOf(gs, v) or nil
-			if type(w) == "table" and w.key == "holding" then key = "holding" end
+			if isHolding(gsComponent(), v) then key = "holding" end
 		end
 		local L = cost_rows.live((okR and rc) or 0, staticPerYear(tv), key, classes)
 		L.key = key
@@ -846,13 +894,10 @@ function data()
 		T.coverageMs = cov
 		T.names, T.lines = {}, {}
 		for __, r in ipairs(T.rows) do
-			-- the vehicle's line for the name tooltip (the game numbers vehicles company-wide)
-			local w = summaryOf(gs, r.v)
-			local line = w and w.line
-			if type(line) ~= "number" or line < 0 then
-				local okT, tv = pcall(api.engine.getComponent, r.v, api.type.ComponentType.TRANSPORT_VEHICLE)
-				line = okT and tv and tv.line or nil
-			end
+			-- the vehicle's line for the name tooltip (the game numbers vehicles company-wide);
+			-- 0.6.2: straight from the component (summaries no longer carry the line)
+			local okT, tv = pcall(api.engine.getComponent, r.v, api.type.ComponentType.TRANSPORT_VEHICLE)
+			local line = okT and tv and tv.line or nil
 			if type(line) == "number" and line >= 0 then T.lines[r.v] = entityName(line) end
 			for __, b in ipairs(r.elsewhere) do
 				if T.names[b] == nil then T.names[b] = buildingName(b) end

@@ -14,7 +14,9 @@
 -- game-script state (saved with the game). State layout:
 --   { version, tSample, tPerfLog, fails,
 --     v = { [vehicle] = History },
---     summary = { [vehicle] = flat Summary (cost_history.deflateSummary) + { line, rc, static, key, first } },
+--     hold = { [vehicle] = 1 } while the vehicle's class is "holding" (0.6.2; the GUI computes the summaries
+--           from v itself, cost_history.summaryOf; the per-vehicle summary of 0.6.1 is emptied on the first sample,
+--           summary = {} stays so a downgrade to 0.6.1 keeps the state),
 --     inc = { [vehicle or "L<line>"] = Ring with bucket.inc } (income records consumed
 --           from income.script.lua's queue state), incSeen = { [recordId] = t },
 --     statR = { [vehicle] = static rate per year }, statT = { [vehicle] = ms of the last check },
@@ -24,23 +26,25 @@
 --           counted / stop index while holding } (holding.lua memory),
 --     pool = { [building] = Pool (cost_history.newPool: one sliding-span entry per vehicle) },
 --     mb = { ["<vehicle>:<building>"] = last seen ms } (one flat table), poolInfo = { buildings, entries }, poolStored,
---     perf = { lastMs, n, get, cls, lua, set, setN = sums since the last perf line } }
+--     perf = { lastMs, n, get, cls, lists, static, miss, hold, lua, other, pools, sweep, inc, set, setN = sums
+--           since the last perf line, maxMs / maxStr = the slowest complete sample and its stages (0.6.2) } }
 -- Vehicles come from transportVehicleSystem.getVehiclesWithState (four lists)
 -- and getLine2VehicleMap; the TRANSPORT_VEHICLE component is only read when
--- the static rate is (re)checked, every STATIC_RECHECK_MS or when the running
+-- the static rate is (re)checked, every STATIC_RECHECK_MS (phased per vehicle) or when the running
 -- cost drops below it (consist changed).
 -- A version mismatch rebuilds the state from scratch.
 
 function data()
-	local VERSION = "0.6.1"
+	local VERSION = "0.6.2"
 	local STATE_VERSION = 7       -- 2: histories carry `first`; 3: income rings `inc` (0.2.0); 5: pools + maintainedBy (0.3.0); 6/7: flat summaries, buckets packed into strings (0.3.1)
 	local MAX_FAILS = 10          -- consecutive failed steps before the state is rebuilt
-	local SAMPLE_MS = 3000       -- game time between samples (8.5 ms per sample at 364 vehicles: state get 2.8, classify 2.8, set 2.9)
+	local SAMPLE_MS = 3000       -- game time between samples (21.8 ms per sample at 510 vehicles, 0.6.1: state get 6.3, work 9.9, set 5.6)
 	local SWEEP_MS = 60000       -- game time between sweeps of rings keyed by lines / buildings
 	local PERF_LOG_MS = 300000   -- game time between perf log lines
+	local SIZES_MS = 3600000     -- game time between state-size counts in the perf line (a walk over ~32k elements, ~5.5 ms at 510 vehicles)
 	local pendingSet = nil       -- set time of this thread's previous sample, not yet summed
+	local pendingMax = nil       -- { ms = get + work, str = stages } of that sample, for the slowest-sample line
 	local gateMode = nil         -- "boundary" (gameTime0 decides) or "state" (fallback: state read every update)
-	local luaMs = 0              -- time inside cost_history (add + window) of the current sample
 	local LOG_PREFIX = "[kampfmoehre_running_costs] "
 
 	local classes = ug_require "kampfmoehre_running_costs_1::/running_costs/cost_classes.lua"
@@ -120,16 +124,20 @@ function data()
 	-- consist static rate per vehicle, kept in the state: { r = per year, t = last check }
 	local STATIC_RECHECK_MS = 60000
 	local MAX_PENALTY_FACTOR = 1.3
-	local function staticOf(s, v, now, rc)
+	local function staticOf(s, v, now, rc, stg)
 		s.statR = s.statR or {}
 		s.statT = s.statT or {}
 		local r, t = s.statR[v], s.statT[v]
 		-- recheck early when rc dropped below the static rate (consist shrunk)
 		-- or rose further above it than the condition penalty can explain
-		-- (consist grew; the penalty tops out around +23 %)
-		if r and now - (t or 0) < STATIC_RECHECK_MS and rc >= r and rc <= r * MAX_PENALTY_FACTOR then
+		-- (consist grew; the penalty tops out around +23 %); the periodic
+		-- recheck is phased per vehicle (0.6.2): before, every vehicle seen
+		-- in the same sample stayed in step and all were re-read together
+		if r and not history.phasedDue(t, now, STATIC_RECHECK_MS, v) and rc >= r and rc <= r * MAX_PENALTY_FACTOR then
 			return r
 		end
+		local t0 = stg.clock:getTime()
+		stg.miss = stg.miss + 1
 		local tv = api.engine.getComponent(v, api.type.ComponentType.TRANSPORT_VEHICLE)
 		r = tv and staticPerYear(tv) or 0
 		s.statR[v], s.statT[v] = r, now
@@ -146,6 +154,7 @@ function data()
 			end
 		end
 		s.statC[v] = cc
+		stg.static = stg.static + (stg.clock:getTime() - t0) / 1000
 		return r
 	end
 
@@ -187,9 +196,6 @@ function data()
 		}
 	end
 
-	-- class keys for cost_history.window (fast path, no field scan)
-	local CLASS_KEYS = {}
-	for i, cl in ipairs(classes.CLASSES) do CLASS_KEYS[i] = cl.key end
 
 	local function vehicleStateEnum()
 		return api.type["enum"] and api.type["enum"].TransportVehicleState
@@ -229,7 +235,12 @@ function data()
 		return buildings, entries
 	end
 
-	local function sample(s, now, dtMs)
+	-- stg = { clock, and ms per stage of this sample: lists, static (re-reads
+	-- only, miss = their number), hold (holding / station reads), lua
+	-- (cost_history add + go-around count), pools, sweep, inc }
+	local function sample(s, now, dtMs, stg)
+		local clock = stg.clock
+		local tStage = clock:getTime()
 		local yearMs = api.util.getDefaultYearDuration()
 		local tvs = api.engine.system.transportVehicleSystem
 		local enum = vehicleStateEnum()
@@ -256,11 +267,14 @@ function data()
 		s.airS = s.airS or {}
 		s.airG = s.airG or {}   -- 0.5.0: missed approaches per airport (station group)
 		s.airA = s.airA or {}
+		s.hold = s.hold or {}   -- 0.6.2
+		-- 0.6.2: summaries are computed by the GUI; an EMPTY table stays because
+		-- 0.6.1 rebuilds a state without one (a downgrade would lose all histories)
+		if type(s.summary) ~= "table" or next(s.summary) ~= nil then s.summary = {} end
 		local count = 0
 		local nAir, nWater = 0, 0   -- perf line: how many vehicles get the holding reads
 		local rcOf = {}   -- running cost per vehicle, reused by the pool sampler
-		local luaClock = api.type.Clock.new()
-		luaMs = 0
+		stg.lists = (clock:getTime() - tStage) / 1000
 		for v, name in pairs(stateOf) do
 			count = count + 1
 			local speed = 0
@@ -270,12 +284,14 @@ function data()
 			end
 			local rc = api.engine.util.vehicle.getRunningCost(v) or 0
 			rcOf[v] = rc
-			local static = staticOf(s, v, now, rc)
+			local static = staticOf(s, v, now, rc, stg)
 			-- holding (0.4.0): aircraft and ships only
 			local hold, goAround = false, false
 			local cc = s.statC[v]
 			if cc == 1 then nAir = nAir + 1 elseif cc == 2 then nWater = nWater + 1 end
+			local tHold = nil
 			if moving and (cc == 1 or cc == 2) then
+				tHold = clock:getTime()
 				local prev = nil
 				if cc == 1 then prev = { f = s.airF[v], h = s.airH[v] or 0, a = s.airA[v], stop = s.airS[v] } end
 				local nxt
@@ -290,16 +306,19 @@ function data()
 			-- road, tram and rail standing en route: before a station or in traffic?
 			local station = false
 			if moving and not hold and cc ~= 1 and cc ~= 2 and speed < classes.STANDING_SPEED then
+				tHold = clock:getTime()
 				station = atStation(v)
 			end
+			if tHold then stg.hold = stg.hold + (clock:getTime() - tHold) / 1000 end
 			local key = classes.classify(name, speed, nil, hold, station)
+			s.hold[v] = (key == "holding") and 1 or nil
 			if static <= 0 then static = rc end   -- unknown parts: no surcharge, cost at rc
 			local h = s.v[v]
 			if h == nil then
 				h = history.new(now)
 				s.v[v] = h
 			end
-			local tLua = luaClock:getTime()
+			local tLua = clock:getTime()
 			history.add(h, now, dtMs, key, static, math.max(0, rc - static), classes.factor(key), yearMs)
 			if goAround then
 				history.addCount(h, now, "g", 1)
@@ -314,20 +333,13 @@ function data()
 					if sg then airports.record(s.airG, sg, now, history) end
 				end
 			end
-			local w = history.window(h, now, yearMs, classes.factor, yearMs, CLASS_KEYS)
-			luaMs = luaMs + (luaClock:getTime() - tLua) / 1000
-			w.line = lineOf[v] or -1
-			w.first = h.first   -- the income table (0.2.0) shares this window
-			w.rc = rc
-			w.static = static
-			w.key = key
-			s.summary[v] = history.deflateSummary(w)   -- flat in the state, inflated by the GUI
+			stg.lua = stg.lua + (clock:getTime() - tLua) / 1000
 		end
 		local gone = nil   -- vehicles that left since the last sample
 		for v in pairs(s.v) do
 			if not stateOf[v] then
 				s.v[v] = nil
-				s.summary[v] = nil
+				s.hold[v] = nil
 				if s.statR then s.statR[v] = nil end
 				if s.statT then s.statT[v] = nil end
 				s.statC[v], s.airF[v], s.airH[v], s.airA[v], s.airS[v] = nil, nil, nil, nil, nil
@@ -342,11 +354,14 @@ function data()
 				if prefix and gone[prefix] then s.mb[k] = nil end
 			end
 		end
+		tStage = clock:getTime()
 		local buildings, entries = samplePools(s, now, dtMs, rcOf, yearMs)
 		s.poolInfo = { buildings = buildings, entries = entries, air = nAir, water = nWater }
+		stg.pools = (clock:getTime() - tStage) / 1000
 		-- every ~60 s: income rings of lines and pool rings of buildings that no
 		-- longer exist, maintainedBy entries older than the window
 		if (s.sweep or 0) + SWEEP_MS <= now then
+			tStage = clock:getTime()
 			s.sweep = now
 			for k in pairs(s.inc or {}) do
 				if type(k) == "string" then
@@ -376,6 +391,7 @@ function data()
 				local d = tonumber(k:match(":(%d+)$"))
 				if d == nil or dropped[d] or type(t) ~= "number" or now - t > yearMs then s.mb[k] = nil end
 			end
+			stg.sweep = (clock:getTime() - tStage) / 1000
 		end
 		return count
 	end
@@ -395,7 +411,7 @@ function data()
 	end
 	local function stateSizes(s)
 		local parts = {}
-		for __, k in ipairs({ "v", "summary", "inc", "incSeen", "pool", "mb", "statR", "statT", "statC", "airF", "airH", "airA", "airS", "airG" }) do
+		for __, k in ipairs({ "v", "hold", "inc", "incSeen", "pool", "mb", "statR", "statT", "statC", "airF", "airH", "airA", "airS", "airG" }) do
 			if type(s[k]) == "table" then
 				local t, n = sizeOf(s[k])
 				parts[#parts + 1] = string.format("%s %d/%d", k, t, n)
@@ -427,10 +443,10 @@ function data()
 		local s = state:get()
 		local tGet = clock:getTime() / 1000
 		if type(s) ~= "table" or s.version ~= STATE_VERSION or type(s.tSample) ~= "number" or s.tSample > now
-			or type(s.v) ~= "table" or type(s.summary) ~= "table" or type(s.pool) ~= "table" then
+			or type(s.v) ~= "table" or type(s.pool) ~= "table" then   -- no summary check: 0.6.2 drops it
 			s = { version = STATE_VERSION, tSample = now, tPerfLog = now, fails = 0,
-				v = {}, summary = {}, inc = {}, pool = {}, mb = {}, statR = {}, statT = {}, statC = {}, airF = {}, airH = {}, airA = {}, airS = {}, airG = {},
-				perf = { lastMs = 0, maxMs = 0 } }
+				v = {}, hold = {}, summary = {}, inc = {}, pool = {}, mb = {}, statR = {}, statT = {}, statC = {}, airF = {}, airH = {}, airA = {}, airS = {}, airG = {},
+				perf = { lastMs = 0 } }
 			state:set(s)
 			log("v" .. VERSION .. " sampler started (fresh state) at gameTime=" .. now)
 			return
@@ -440,9 +456,11 @@ function data()
 		-- after a long pause one sample must not fill more than one bucket
 		local dtMs = math.min(now - s.tSample, history.BUCKET_MS)
 		s.tSample = now
-		local count = sample(s, now, dtMs)
+		local stg = { clock = clock, lists = 0, static = 0, miss = 0, hold = 0, lua = 0, pools = 0, sweep = 0, inc = 0 }
+		local count = sample(s, now, dtMs, stg)
 		if count == nil then return end   -- vehicle lists unavailable this tick: nothing written
 		-- income records queued by income.script.lua (its own, tiny state)
+		local tInc = clock:getTime()
 		s.inc = s.inc or {}
 		s.incSeen = s.incSeen or {}
 		local queue = incomeQueue()
@@ -456,40 +474,76 @@ function data()
 				end
 			end
 		end
+		stg.inc = (clock:getTime() - tInc) / 1000
 		s.fails = 0
 		local tSample = clock:getTime() / 1000
+		local work = tSample - tGet
+		-- per-vehicle work not in a named stage: getSpeed / getRunningCost / classify, cleanup of gone vehicles
+		local other = math.max(0, work - stg.lists - stg.static - stg.hold - stg.lua - stg.pools - stg.sweep - stg.inc)
+		local stages = string.format("get %.2f, lists %.2f, static %.2f (%d re-reads), holding/station %.2f, history %.2f, other %.2f, pools %.2f, sweep %.2f, income %.2f",
+			tGet, stg.lists, stg.static, stg.miss, stg.hold, stg.lua, other, stg.pools, stg.sweep, stg.inc)
 		-- perf sums live in the state, so they must be written before the set;
 		-- the set time of a sample is only known afterwards and is carried in
-		-- a module local to this thread's next sample (counted separately)
-		local perf = s.perf or { lastMs = 0, maxMs = 0 }
+		-- module locals to this thread's next sample (counted separately, also
+		-- for the slowest complete sample)
+		local perf = s.perf or {}
 		s.perf = perf
-		perf.n = (perf.n or 0) + 1
-		perf.get = (perf.get or 0) + tGet
-		perf.cls = (perf.cls or 0) + (tSample - tGet)
-		perf.lua = (perf.lua or 0) + luaMs
+		local function sum(k, v) perf[k] = (perf[k] or 0) + v end
+		sum("n", 1); sum("get", tGet); sum("cls", work); sum("lists", stg.lists); sum("static", stg.static)
+		sum("miss", stg.miss); sum("hold", stg.hold); sum("lua", stg.lua); sum("other", other); sum("pools", stg.pools)
+		sum("sweep", stg.sweep); sum("inc", stg.inc)
 		if pendingSet then
-			perf.setN = (perf.setN or 0) + 1
-			perf.set = (perf.set or 0) + pendingSet
-			pendingSet = nil
+			sum("setN", 1); sum("set", pendingSet)
+			if pendingMax and pendingMax.ms + pendingSet > (perf.maxMs or 0) then
+				perf.maxMs = pendingMax.ms + pendingSet
+				perf.maxStr = string.format("%s, set %.2f", pendingMax.str, pendingSet)
+			end
+			pendingSet, pendingMax = nil, nil
 		end
 		local logNow = now - (s.tPerfLog or 0) >= PERF_LOG_MS
-		if logNow then s.tPerfLog = now end
+		local snap = nil
+		local countSizes = false
+		if logNow then
+			-- the state-size walk is its own spike in this update (0.6.2): only
+			-- every SIZES_MS, decided before the set so the time is saved with it
+			countSizes = type(s.tSizes) ~= "number" or s.tSizes > now or now - s.tSizes >= SIZES_MS
+			if countSizes then s.tSizes = now end
+			-- take the sums out and reset them BEFORE the set: one state copy per
+			-- PERF_LOG_MS instead of a second set for the reset (0.6.2)
+			s.tPerfLog = now
+			snap = perf
+			snap.incItems = s.incItems or 0
+			s.perf = { lastMs = tSample }
+			s.incItems = 0
+		end
 		state:set(s)
 		local ms = clock:getTime() / 1000
-		pendingSet = ms - tSample
-		if logNow then
-			perf.setN = (perf.setN or 0) + 1
-			perf.set = (perf.set or 0) + pendingSet
-			pendingSet = nil
-			local n, setN = math.max(1, perf.n or 1), math.max(1, perf.setN or 1)
-			local meanGet, meanCls, meanSet = perf.get / n, perf.cls / n, perf.set / setN
-			local pi = s.poolInfo or {}
-			log(string.format("perf: mean of %d samples %.2f ms (state get %.2f, classify %.2f of which history %.2f, state set %.2f), last %.2f ms, gate %s, %d vehicles (%d aircraft, %d ships), %d buildings, %d pool entries (%d stored), %d income records consumed since the last line; %s",
-				n, meanGet + meanCls + meanSet, meanGet, meanCls, (perf.lua or 0) / n, meanSet, ms, tostring(gateMode), count, pi.air or 0, pi.water or 0, pi.buildings or 0, pi.entries or 0, s.poolStored or 0, s.incItems or 0, stateSizes(s)))
-			perf.lastMs, perf.n, perf.get, perf.cls, perf.lua, perf.set, perf.setN = ms, 0, 0, 0, 0, 0, 0
-			s.incItems = 0
-			state:set(s)   -- the reset sums and counters (a second copy, once per PERF_LOG_MS)
+		if not logNow then
+			pendingSet = ms - tSample
+			pendingMax = { ms = tSample, str = stages }
+			return
 		end
+		local setMs = ms - tSample
+		snap.setN = (snap.setN or 0) + 1
+		snap.set = (snap.set or 0) + setMs
+		if ms > (snap.maxMs or 0) then
+			snap.maxMs = ms
+			snap.maxStr = string.format("%s, set %.2f", stages, setMs)
+		end
+		local n, setN = math.max(1, snap.n or 1), math.max(1, snap.setN or 1)
+		local function mean(k) return (snap[k] or 0) / n end
+		local meanSet = (snap.set or 0) / setN
+		local pi = s.poolInfo or {}
+		local sizes = "state sizes counted every " .. (SIZES_MS / 60000) .. " min of game time"
+		if countSizes then
+			local tSizes = clock:getTime()
+			sizes = stateSizes(s)
+			sizes = string.format("%s (counted in %.2f ms)", sizes, (clock:getTime() - tSizes) / 1000)
+		end
+		log(string.format("perf: mean of %d samples %.2f ms (state get %.2f, work %.2f = vehicle lists %.2f, static rate %.2f (%.1f re-reads), holding/station %.2f, history %.2f, other per-vehicle %.2f, pools %.2f, sweep %.2f, income queue %.2f; state set %.2f); slowest %.2f ms (%s); this one %.2f ms, gate %s, %d vehicles (%d aircraft, %d ships), %d buildings, %d pool entries (%d stored), %d income records consumed since the last line; %s",
+			n, mean("get") + mean("cls") + meanSet, mean("get"), mean("cls"), mean("lists"), mean("static"), mean("miss"), mean("hold"), mean("lua"), mean("other"),
+			mean("pools"), mean("sweep"), mean("inc"), meanSet, snap.maxMs or 0, tostring(snap.maxStr or "-"), ms, tostring(gateMode), count,
+			pi.air or 0, pi.water or 0, pi.buildings or 0, pi.entries or 0, s.poolStored or 0, snap.incItems, sizes))
 	end
 
 	-- a step that keeps failing on a state of the current version (e.g. a

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.6.2 (unreleased)
+
+Performance follow-ups from a player's report (TF3 Perf Monitor on a 130-mod save, mod.io mail 2026-11):
+
+- Income collector: the queue in its state holds one packed string per batch
+  (`<at>|<rk>,<key>,<t>,<n>,<base>,<ok>,<q>|…`) instead of one table of 8 string-keyed fields per record; the game
+  copies the state per element on every batch's get/set, ~36 elements per batch become 1. Record tables of 0.6.1
+  saves are still read. The sampler's `incSeen` remembers one id per batch instead of one per record.
+- Income perf line: the state set is now measured (carried to the thread's next batch); before, the line said
+  "state get/set incl." but stopped the clock before the set. It prints get + work and set separately.
+- Sampler: the periodic re-read of a vehicle's consist (static rate, `TRANSPORT_VEHICLE` copy every 60 s) is
+  phased per vehicle id (`cost_history.phasedDue`); vehicles first seen in the same sample, i.e. all of them
+  after loading, used to be re-read together in one sample every 60 s.
+- Sampler perf line: means per stage (vehicle lists, static rate with the number of re-reads, holding/station
+  reads, history, other per-vehicle work, pools, sweep, income queue, state get/set) and the stages of the
+  slowest complete sample since the last line. The state-size count (a walk over the whole state, ~5.5 ms at
+  510 vehicles, its own spike every 5 min) runs once per hour of game time and prints its time. The perf line no
+  longer writes the state a second time to reset its sums.
+- Sampler no longer stores a per-vehicle summary (8.2k of 32k state elements, the history window per vehicle per
+  sample, 6-7 ms of 21 ms at 510 vehicles); the GUI computes it from the history for the shown vehicles at the
+  last sample time (`cost_history.summaryOf`, read via `state_native:findPath({"v", vehicle})`); a small `hold`
+  set carries the holding flag for the live row. Existing saves keep their histories (the summary is dropped on
+  the first sample, no state rebuild).
+- Income collector: the record id prefix per Lua state is built from the address of a table kept for the session
+  instead of `math.random` (the sim threads' Lua states may share an unseeded generator; two threads with the same
+  prefix would overwrite or skip each other's batches).
+
 ## 0.6.1 (2026-11-18)
 
 - Sampler: only the update whose game time crosses a 3 s mark (`GAME_TIME.gameTime0` → `gameTime`) reads the

@@ -33,10 +33,11 @@
 -- the new records into the rings of its own state every sample, deduplicated
 -- by record id. A per-batch get/set of a tiny state costs a fraction of a
 -- millisecond; writing the rings per batch was the expensive variant.
--- State: { version, q = { [id] = { rk, key, t, n, base, ok, q, at } }, batches, items, split, perf, tPerfLog }
+-- State: { version, q = { [id] = packed batch "<at>|<rk>,<key>,<t>,<n>,<base>,<ok>,<q>|…" (0.6.2; a
+-- record table per entry before, still read) }, batches, items, split, perf, tPerfLog }
 
 function data()
-	local VERSION = "0.6.1"
+	local VERSION = "0.6.2"
 	local INCOME_STATE_VERSION = 3  -- 3: a queue of records, consumed by the cost sampler
 	local QUEUE_MS = 8000         -- records stay this long (the sampler reads every 3 s; ~0.3 ms per batch at 15 s)
 	local PERF_LOG_MS = 300000
@@ -63,8 +64,17 @@ function data()
 	local seenLifecycle = {}
 	local passengerIdCache = nil
 	local buffer = history.newBuffer()
+	-- set time of this thread's previous batch and its get + work time: the
+	-- set is only measured after the write, so it is summed with the next
+	-- batch of the same thread (0.6.2; before, the log said "get/set incl."
+	-- but stopped the clock before the set)
+	local pendingSet, pendingWork = nil, nil
 	-- id prefix unique per Lua state (threads cannot see each other's counters)
 	local tag = nil
+	-- kept alive for the whole session: its address is unique among the
+	-- live Lua states of the process (the threads' states may share an
+	-- unseeded math.random, so a random tag could repeat across threads)
+	local tagAnchor = {}
 
 
 	local function passengerId()
@@ -127,7 +137,7 @@ function data()
 
 	local function freshState(now)
 		return { version = INCOME_STATE_VERSION, q = {}, batches = 0, items = 0, tPerfLog = now or 0,
-			perf = { ms = 0, n = 0, maxMs = 0 } }
+			perf = {} }
 	end
 
 	local function handleBatch(state, id, param)
@@ -136,7 +146,8 @@ function data()
 		local now = gameTime()
 		if type(now) ~= "number" then return end
 		if tag == nil then
-			tag = string.format("%x%x", math.floor(now % 1000000), math.random(1, 1000000000))
+			local addr = string.match(tostring(tagAnchor), "(%x+)$") or tostring(math.random(1, 1000000000))
+			tag = string.format("%x", math.floor(now % 1000000)) .. addr
 		end
 		local isPassengers = (id == "SimEntityAtVehicleSystem")
 		local debugThis = debuggedBatches < DEBUG_BATCHES
@@ -194,20 +205,30 @@ function data()
 		s.items = (s.items or 0) + items
 		s.split = (s.split or 0) + split
 		s.batches = (s.batches or 0) + 1
-		local ms = clock:getTime() / 1000
-		s.perf = s.perf or { ms = 0, n = 0, maxMs = 0 }
-		s.perf.ms = (s.perf.ms or 0) + ms
-		s.perf.n = (s.perf.n or 0) + 1
-		if ms > (s.perf.maxMs or 0) then s.perf.maxMs = ms end
+		local ms = clock:getTime() / 1000   -- get + work of this batch
+		local perf = s.perf or {}
+		s.perf = perf
+		perf.ms = (perf.ms or 0) + ms
+		perf.n = (perf.n or 0) + 1
+		if pendingSet then
+			perf.set = (perf.set or 0) + pendingSet
+			perf.setN = (perf.setN or 0) + 1
+			if pendingWork + pendingSet > (perf.maxMs or 0) then perf.maxMs = pendingWork + pendingSet end
+			pendingSet, pendingWork = nil, nil
+		end
 		if now - (s.tPerfLog or 0) >= PERF_LOG_MS then
 			local qn = 0
 			for __ in pairs(s.q) do qn = qn + 1 end
-			log(string.format("income perf over %.0f s of game time: %d batches / %d items (%d split over transfer legs), %.2f ms per batch (state get/set incl.), max %.2f ms, %d records queued",
-				(now - (s.tPerfLog or 0)) / 1000, s.batches or 0, s.items or 0, s.split or 0, s.perf.ms / math.max(1, s.perf.n), s.perf.maxMs, qn))
-			s.perf = { ms = 0, n = 0, maxMs = 0 }
+			local n, setN = math.max(1, perf.n), math.max(1, perf.setN or 1)
+			log(string.format("income perf over %.0f s of game time: %d batches / %d items (%d split over transfer legs), %.2f ms per batch (get + work %.2f, state set %.2f), slowest %.2f ms, %d batches queued",
+				(now - (s.tPerfLog or 0)) / 1000, s.batches or 0, s.items or 0, s.split or 0, perf.ms / n + (perf.set or 0) / setN,
+				perf.ms / n, (perf.set or 0) / setN, perf.maxMs or 0, qn))
+			s.perf = {}
 			s.batches, s.items, s.split, s.tPerfLog = 0, 0, 0, now
 		end
 		state:set(s)
+		pendingSet = clock:getTime() / 1000 - ms
+		pendingWork = ms
 	end
 
 	local function handleEvent(userParams, state, src, id, name, param)

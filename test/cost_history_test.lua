@@ -193,11 +193,23 @@ M.bufferAdd(buf, "L9", 3, 6 * M.BUCKET_MS + 20, 7, false)
 check("buffer counts, since = oldest item", buf.items == 3 and buf.since == 6 * M.BUCKET_MS + 10)
 local q = {}
 local added = M.queueAppend(q, buf, "t1", 6 * M.BUCKET_MS + 30)
-check("one record per ring and cargo, ids from the tag", added == 2 and q["t1-1"] ~= nil and q["t1-2"] ~= nil)
-local recs = { q["t1-1"], q["t1-2"] }
+-- 0.6.2: one packed string per batch (the state is copied per element: a
+-- record table cost 9 elements with string keys, a batch string costs one)
+check("one record per ring and cargo, one queue entry per batch", added == 2 and type(q["t1-1"]) == "string" and q["t1-2"] == nil)
+local at, recs = M.queueEntry(q["t1-1"])
+check("entry time", at == 6 * M.BUCKET_MS + 30)
 table.sort(recs, function(a, b) return tostring(a.rk) < tostring(b.rk) end)
-check("record fields", recs[1].rk == 25245 and recs[1].key == 7 and recs[1].n == 2 and recs[1].base == 150 and recs[1].ok == 1 and recs[1].q == 1 and recs[1].t == 6 * M.BUCKET_MS + 10)
+check("record fields", #recs == 2 and recs[1].rk == 25245 and recs[1].key == 7 and recs[1].n == 2 and recs[1].base == 150 and recs[1].ok == 1 and recs[1].q == 1 and recs[1].t == 6 * M.BUCKET_MS + 10)
 check("line-level record", recs[2].rk == "L9" and recs[2].n == 1 and recs[2].q == 1 and recs[2].ok == 0)
+local bufF = M.newBuffer()
+M.bufferAdd(bufF, 5, 7, 1000, 0.1 + 0.2, true)
+local qF = {}
+M.queueAppend(qF, bufF, "f", 1000)
+local __, recsF = M.queueEntry(qF["f-1"])
+check("fractional base survives packing", recsF[1].base == 0.1 + 0.2)
+-- a record table of 0.6.1 (old save) still reads as one record
+local atL, recsL = M.queueEntry({ rk = "L4", key = 3, t = 50, n = 2, base = 9, ok = 1, q = 2, at = 60 })
+check("legacy record table", atL == 60 and #recsL == 1 and recsL[1].rk == "L4" and recsL[1].n == 2 and recsL[1].base == 9)
 M.queueTrim(q, 6 * M.BUCKET_MS + 30 + 10000, 10000)
 check("trim keeps records younger than the age", q["t1-1"] ~= nil)
 M.queueTrim(q, 6 * M.BUCKET_MS + 30 + 10001, 10000)
@@ -213,6 +225,49 @@ check("consume adds once", M.queueConsume(q2, rings, seen, 6 * M.BUCKET_MS + 40)
 check("consumed into the ring", M.windowIncome(rings[25245], 6 * M.BUCKET_MS + 50, Y, nil)[7].n == 1)
 M.queueConsume(q2, rings, seen, 6 * M.BUCKET_MS + 40 + 120000)
 check("seen set pruned after a while", next(seen) == nil)
+
+-- summaryOf (0.6.2): the GUI builds the summary from the history; it must
+-- equal what the sampler stored before (window -> deflate -> inflate)
+local hs = M.new(1000)
+M.add(hs, 4000, 3000, "driving", 1461000, 14610, 1.0, Y)
+M.add(hs, 7000, 3000, "terminal", 1461000, 0, 0.4, Y)
+M.addCount(hs, 7000, "g", 2)
+local skeys = { "driving", "terminal", "depot" }
+local oldS = M.inflateSummary(M.deflateSummary(M.window(hs, 7000, Y, F, Y, skeys)))
+local newS = M.summaryOf(hs, 7000, Y, F, skeys)
+near("summary equals the old window + deflate/inflate path: total", newS.total, oldS.total, 1e-9)
+near("... driving cost", newS.c.driving, oldS.c.driving, 1e-9)
+near("... terminal seconds", newS.t.terminal, oldS.t.terminal, 1e-9)
+near("... coverage", newS.cov, oldS.cov, 1e-9)
+near("... go-arounds", newS.g, 2, 1e-9)
+check("summary carries first", newS.first == 1000)
+local emptyS = M.summaryOf(nil, 7000, Y, F, skeys)
+check("summary of a missing history", emptyS.cov == 0 and emptyS.total == 0 and emptyS.first == nil)
+
+-- phased rechecks (0.6.2): vehicles first checked in the same sample become
+-- due in different samples, each exactly once per period
+local PER, SMP = 60000, 3000
+local perSample, dueCount, maxPer = {}, {}, 0
+for id = 25000, 25509 do
+	local last = 0
+	dueCount[id] = 0
+	for now = SMP, 2 * PER, SMP do
+		if M.phasedDue(last, now, PER, id) then
+			last = now
+			dueCount[id] = dueCount[id] + 1
+			perSample[now] = (perSample[now] or 0) + 1
+		end
+	end
+end
+local onceEach = true
+for __, n in pairs(dueCount) do if n < 2 or n > 3 then onceEach = false end end
+for __, n in pairs(perSample) do if n > maxPer then maxPer = n end end
+check("phased: every vehicle due once per period", onceEach)
+check("phased: spread over the samples (510 vehicles, 20 samples per period)", maxPer <= 60, "max " .. maxPer .. " in one sample")
+check("phased: never more than a period late", M.phasedDue(0, PER, PER, 12345) == true)
+check("phased: not due again in the same sample", M.phasedDue(3000, 3000, PER, 12345) == false)
+check("phased: time stepped back is due", M.phasedDue(9000, 3000, PER, 12345) == true)
+check("phased: never checked is due", M.phasedDue(nil, 3000, PER, 12345) == true)
 
 -- maintenance pools (0.3.0): one entry per vehicle with a sliding span
 -- [t0, t1], not buckets (7 buckets × ~1300 pairs per bucket on the big save
