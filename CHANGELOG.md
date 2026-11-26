@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.2 (unreleased)
+## 0.6.2 (2026-11-26)
 
 Performance follow-ups from a player's report (TF3 Perf Monitor on a 130-mod save, mod.io mail 2026-11):
 
