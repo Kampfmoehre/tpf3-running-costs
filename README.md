@@ -299,21 +299,26 @@ rate of a healthy vehicle.
   colours; the sampler and the GUI both iterate it, so later versions can add
   classes (e.g. speed buckets) without touching the table code.
 
-Cost, measured 2026-10-31 on a save with about 380 vehicles, 121 lines and
-48 depots or maintenance buildings with the window full (the state stops
-growing after one default year), mean over 100 samples: 0.3.1 takes about
-15 ms of one simulation pool thread every 3 s of game time (0.3.0 about
-20 ms, 0.2.0 about 18 ms). Reading and writing the saved state is about
-8.5 ms of it (15.8 ms in 0.3.0): the game's copy costs 0.1-0.3 µs per
-element, a table, a number or a string alike (`docs/probes/state_probe/`),
-so 0.3.1 stores each closed time bucket of the cost and income histories as
-one packed string ("t0=...;n=...;t_driving=...") and only the current bucket
-as a table; the state shrank from ~54 000 to ~25 000 elements. The rest is
-engine queries (~3 ms) and the Lua of the histories (~3.7 ms: adding the
-sample and re-reading the 7 buckets of every vehicle pro rata). No visible
-frame-rate change. The income collector adds about 0.2 ms per batch of paid
-items (~7 batches per second of game time on that save). Open windows read
-one small summary and one income ring per shown vehicle every 2 s; a
+Cost, measured 2026-11-26 on a save with 510 vehicles and 58 depots or
+maintenance buildings with the window full, mean over 100 samples (0.6.2):
+the sampler takes about 12 ms of one simulation pool thread every 3 s of game
+time (0.6.1: 21.7 ms), i.e. about 4 ms per second of game time. Reading and
+writing the saved state is 8.9 ms of it (state get 4.8, set 4.1): the game's
+copy costs 0.1-0.3 µs per element, a table, a number or a string alike
+(`docs/probes/state_probe/`), so closed time buckets are stored as one packed
+string each ("t0=...;n=...;t_driving=...") and the state holds only what the
+sampler needs to continue (no per-vehicle summaries since 0.6.2: the GUI
+computes them from the history of the vehicles it shows, 0.2-0.3 ms per
+refresh of a 10-vehicle line window). The rest is about 3.1 ms: vehicle lists
+0.2, static rate re-reads 0.5 (phased per vehicle), holding/station reads 0.1,
+history 0.5, other per-vehicle work 0.9, maintenance pools 0.6, income queue
+0.3. The slowest sample (about 14-20 ms) is the one where every vehicle's
+current bucket closes and is packed (every 243.5 s). The perf line in
+`stdout.txt` (every 5 min of game time) prints these stages and the slowest
+sample. The income collector takes 0.12-0.17 ms per batch of paid items
+including its state write (~8 batches per second of game time on that save,
+≈ 1-1.4 ms per second): its queue holds one packed string per batch. Open
+windows read one history and one income ring per shown vehicle every 2 s; a
 building window reads its pool and one entry per listed vehicle.
 
 - Infrastructure upkeep per town area (0.6.0): no game script. The GUI script
