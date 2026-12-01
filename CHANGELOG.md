@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.3 (2026-12-01)
+
+State diet, suggested by x4dzior (his 261-vehicle save: 72 % of a sample was the state copy); 510-vehicle save,
+mean of 100 samples: 12.2 → 10.9-11.2 ms per sample (state get 4.95 → 4.2-4.4, set 4.0 → 3.6), 478-495 of ~850
+pool entries packed:
+
+- Maintenance pools: the entry of a vehicle that left a pool (not seen for 10 s) is stored as one string
+  (`t0,t1,s,fee,gfee,ffee,c0,c1`, `cost_history.packPool` in the sampler's 60 s sweep) instead of a table of 8
+  fields; `addPool` unpacks it when the vehicle returns, `windowPool` / `prunePool` read both forms. The perf line
+  counts the packed entries.
+- The static-rate recheck no longer stores a check time per vehicle (`statT` dropped): a vehicle is due when its
+  phase mark lies between the previous sample and this one (`phasedDue(now - dt, now, …)`).
+
 ## 0.6.2 (2026-11-26)
 
 Performance follow-ups from a player's report (TF3 Perf Monitor on a 130-mod save, mod.io mail 2026-11):

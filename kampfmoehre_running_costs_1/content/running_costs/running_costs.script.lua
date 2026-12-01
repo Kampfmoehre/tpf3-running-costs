@@ -19,7 +19,8 @@
 --           summary = {} stays so a downgrade to 0.6.1 keeps the state),
 --     inc = { [vehicle or "L<line>"] = Ring with bucket.inc } (income records consumed
 --           from income.script.lua's queue state), incSeen = { [recordId] = t },
---     statR = { [vehicle] = static rate per year }, statT = { [vehicle] = ms of the last check },
+--     statR = { [vehicle] = static rate per year } (statT, the time of the last check, is gone since 0.6.3:
+--           the phased recheck is "due since the previous sample"),
 --     statC = { [vehicle] = carrier: 1 air, 2 water, 0 other } (0.4.0, read with the static rate),
 --     airG = { [station group] = Ring with bucket.g } (missed approaches per airport, 0.5.0; pruned when empty),
 --     airF / airH / airA / airS = { [aircraft] = last flight state / 1 while holding / 1 while a drop may be
@@ -35,7 +36,7 @@
 -- A version mismatch rebuilds the state from scratch.
 
 function data()
-	local VERSION = "0.6.2"
+	local VERSION = "0.6.3"
 	local STATE_VERSION = 7       -- 2: histories carry `first`; 3: income rings `inc` (0.2.0); 5: pools + maintainedBy (0.3.0); 6/7: flat summaries, buckets packed into strings (0.3.1)
 	local MAX_FAILS = 10          -- consecutive failed steps before the state is rebuilt
 	local SAMPLE_MS = 3000       -- game time between samples (21.8 ms per sample at 510 vehicles, 0.6.1: state get 6.3, work 9.9, set 5.6)
@@ -121,26 +122,27 @@ function data()
 		return 0
 	end
 
-	-- consist static rate per vehicle, kept in the state: { r = per year, t = last check }
+	-- consist static rate per vehicle, kept in the state as statR[v] (per year)
 	local STATIC_RECHECK_MS = 60000
 	local MAX_PENALTY_FACTOR = 1.3
-	local function staticOf(s, v, now, rc, stg)
+	local function staticOf(s, v, now, dtMs, rc, stg)
 		s.statR = s.statR or {}
-		s.statT = s.statT or {}
-		local r, t = s.statR[v], s.statT[v]
+		local r = s.statR[v]
 		-- recheck early when rc dropped below the static rate (consist shrunk)
 		-- or rose further above it than the condition penalty can explain
 		-- (consist grew; the penalty tops out around +23 %); the periodic
 		-- recheck is phased per vehicle (0.6.2): before, every vehicle seen
-		-- in the same sample stayed in step and all were re-read together
-		if r and not history.phasedDue(t, now, STATIC_RECHECK_MS, v) and rc >= r and rc <= r * MAX_PENALTY_FACTOR then
+		-- in the same sample stayed in step and all were re-read together;
+		-- 0.6.3: due when the vehicle's phase mark lies since the previous
+		-- sample (now - dtMs), so no check time is stored per vehicle
+		if r and not history.phasedDue(now - dtMs, now, STATIC_RECHECK_MS, v) and rc >= r and rc <= r * MAX_PENALTY_FACTOR then
 			return r
 		end
 		local t0 = stg.clock:getTime()
 		stg.miss = stg.miss + 1
 		local tv = api.engine.getComponent(v, api.type.ComponentType.TRANSPORT_VEHICLE)
 		r = tv and staticPerYear(tv) or 0
-		s.statR[v], s.statT[v] = r, now
+		s.statR[v] = r
 		s.statC = s.statC or {}
 		local cc = tv and carrierCode(tv.carrier) or 0
 		if tv and tv.carrier == nil then
@@ -268,6 +270,7 @@ function data()
 		s.airG = s.airG or {}   -- 0.5.0: missed approaches per airport (station group)
 		s.airA = s.airA or {}
 		s.hold = s.hold or {}   -- 0.6.2
+		s.statT = nil           -- 0.6.3: no stored check times
 		-- 0.6.2: summaries are computed by the GUI; an EMPTY table stays because
 		-- 0.6.1 rebuilds a state without one (a downgrade would lose all histories)
 		if type(s.summary) ~= "table" or next(s.summary) ~= nil then s.summary = {} end
@@ -284,7 +287,7 @@ function data()
 			end
 			local rc = api.engine.util.vehicle.getRunningCost(v) or 0
 			rcOf[v] = rc
-			local static = staticOf(s, v, now, rc, stg)
+			local static = staticOf(s, v, now, dtMs, rc, stg)
 			-- holding (0.4.0): aircraft and ships only
 			local hold, goAround = false, false
 			local cc = s.statC[v]
@@ -341,7 +344,6 @@ function data()
 				s.v[v] = nil
 				s.hold[v] = nil
 				if s.statR then s.statR[v] = nil end
-				if s.statT then s.statT[v] = nil end
 				s.statC[v], s.airF[v], s.airH[v], s.airA[v], s.airS[v] = nil, nil, nil, nil, nil
 				if s.inc then s.inc[v] = nil end
 				gone = gone or {}
@@ -371,7 +373,7 @@ function data()
 				end
 			end
 			local dropped = {}
-			local stored = 0
+			local stored, packed = 0, 0
 			for d, pool in pairs(s.pool or {}) do
 				local okE, exists = pcall(api.engine.entityExists, d)
 				if okE and not exists then
@@ -379,10 +381,15 @@ function data()
 					dropped[d] = true
 				else
 					history.prunePool(pool, now, yearMs)
-					for __ in pairs(pool.v or {}) do stored = stored + 1 end
+					-- 0.6.3: entries of vehicles that left the pool become one string each
+					history.packPool(pool, now, history.GAP_MS)
+					for __, e in pairs(pool.v or {}) do
+						stored = stored + 1
+						if type(e) == "string" then packed = packed + 1 end
+					end
 				end
 			end
-			s.poolStored = stored   -- entries kept in the state (perf line)
+			s.poolStored, s.poolPacked = stored, packed   -- entries kept in the state, packed ones (perf line)
 			s.airports = airports.prune(s.airG, now, yearMs, function(e)
 				local okE, ex = pcall(api.engine.entityExists, e)
 				return not (okE and ex == false)
@@ -411,7 +418,7 @@ function data()
 	end
 	local function stateSizes(s)
 		local parts = {}
-		for __, k in ipairs({ "v", "hold", "inc", "incSeen", "pool", "mb", "statR", "statT", "statC", "airF", "airH", "airA", "airS", "airG" }) do
+		for __, k in ipairs({ "v", "hold", "inc", "incSeen", "pool", "mb", "statR", "statC", "airF", "airH", "airA", "airS", "airG" }) do
 			if type(s[k]) == "table" then
 				local t, n = sizeOf(s[k])
 				parts[#parts + 1] = string.format("%s %d/%d", k, t, n)
@@ -445,7 +452,7 @@ function data()
 		if type(s) ~= "table" or s.version ~= STATE_VERSION or type(s.tSample) ~= "number" or s.tSample > now
 			or type(s.v) ~= "table" or type(s.pool) ~= "table" then   -- no summary check: 0.6.2 drops it
 			s = { version = STATE_VERSION, tSample = now, tPerfLog = now, fails = 0,
-				v = {}, hold = {}, summary = {}, inc = {}, pool = {}, mb = {}, statR = {}, statT = {}, statC = {}, airF = {}, airH = {}, airA = {}, airS = {}, airG = {},
+				v = {}, hold = {}, summary = {}, inc = {}, pool = {}, mb = {}, statR = {}, statC = {}, airF = {}, airH = {}, airA = {}, airS = {}, airG = {},
 				perf = { lastMs = 0 } }
 			state:set(s)
 			log("v" .. VERSION .. " sampler started (fresh state) at gameTime=" .. now)
@@ -540,10 +547,10 @@ function data()
 			sizes = stateSizes(s)
 			sizes = string.format("%s (counted in %.2f ms)", sizes, (clock:getTime() - tSizes) / 1000)
 		end
-		log(string.format("perf: mean of %d samples %.2f ms (state get %.2f, work %.2f = vehicle lists %.2f, static rate %.2f (%.1f re-reads), holding/station %.2f, history %.2f, other per-vehicle %.2f, pools %.2f, sweep %.2f, income queue %.2f; state set %.2f); slowest %.2f ms (%s); this one %.2f ms, gate %s, %d vehicles (%d aircraft, %d ships), %d buildings, %d pool entries (%d stored), %d income records consumed since the last line; %s",
+		log(string.format("perf: mean of %d samples %.2f ms (state get %.2f, work %.2f = vehicle lists %.2f, static rate %.2f (%.1f re-reads), holding/station %.2f, history %.2f, other per-vehicle %.2f, pools %.2f, sweep %.2f, income queue %.2f; state set %.2f); slowest %.2f ms (%s); this one %.2f ms, gate %s, %d vehicles (%d aircraft, %d ships), %d buildings, %d pool entries (%d stored, %d packed), %d income records consumed since the last line; %s",
 			n, mean("get") + mean("cls") + meanSet, mean("get"), mean("cls"), mean("lists"), mean("static"), mean("miss"), mean("hold"), mean("lua"), mean("other"),
 			mean("pools"), mean("sweep"), mean("inc"), meanSet, snap.maxMs or 0, tostring(snap.maxStr or "-"), ms, tostring(gateMode), count,
-			pi.air or 0, pi.water or 0, pi.buildings or 0, pi.entries or 0, s.poolStored or 0, snap.incItems, sizes))
+			pi.air or 0, pi.water or 0, pi.buildings or 0, pi.entries or 0, s.poolStored or 0, s.poolPacked or 0, snap.incItems, sizes))
 	end
 
 	-- a step that keeps failing on a state of the current version (e.g. a

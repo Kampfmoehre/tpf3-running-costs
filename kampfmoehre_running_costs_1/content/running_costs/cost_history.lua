@@ -275,7 +275,53 @@ end
 -- new data is added, so it never represents more than one window (assuming
 -- its data is spread evenly over the span). A gap of more than GAP_MS between
 -- samples starts a new visit (c0 restarts).
+-- Packed entries (0.6.3): an entry whose vehicle left the pool (not seen for
+-- GAP_MS) is stored as ONE string "t0,t1,s,fee,gfee,ffee,c0,c1" (packPool, in
+-- the sampler's sweep): 9 state elements -> 1, and an idle entry does not
+-- change until the vehicle returns (addPool unpacks it) or it is pruned.
 M.GAP_MS = 10000
+
+local function poolNum(x)
+	if x == nil then return "" end
+	return string.format("%.17g", x)
+end
+
+-- Entry table -> packed string
+function M.encodePoolEntry(e)
+	return poolNum(e.t0) .. "," .. poolNum(e.t1) .. "," .. poolNum(e.s) .. "," .. poolNum(e.fee) .. ","
+		.. poolNum(e.gfee) .. "," .. poolNum(e.ffee) .. "," .. poolNum(e.c0) .. "," .. poolNum(e.c1)
+end
+
+-- packed string -> a fresh Entry table; a table passes through; nil otherwise
+function M.decodePoolEntry(x)
+	if type(x) == "table" then return x end
+	if type(x) ~= "string" then return nil end
+	local t0, t1, sec, fee, gfee, ffee, c0, c1 = string.match(x, "^([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*)$")
+	if t0 == nil then return nil end
+	return { t0 = tonumber(t0) or 0, t1 = tonumber(t1) or 0, s = tonumber(sec) or 0, fee = tonumber(fee) or 0,
+		gfee = tonumber(gfee) or 0, ffee = tonumber(ffee) or 0, c0 = tonumber(c0), c1 = tonumber(c1) }
+end
+local decodePoolEntry = M.decodePoolEntry
+
+-- t1 of an entry without decoding all of it (prune)
+local function poolT1(x)
+	if type(x) == "table" then return x.t1 end
+	if type(x) == "string" then return tonumber(string.match(x, "^[^,]*,([^,]*)")) end
+	return nil
+end
+
+-- packs every table entry not seen for more than idleMs -> number packed
+function M.packPool(pool, nowMs, idleMs)
+	local n = 0
+	if not pool or type(pool.v) ~= "table" then return n end
+	for v, e in pairs(pool.v) do
+		if type(e) == "table" and type(e.t1) == "number" and nowMs - e.t1 > idleMs then
+			pool.v[v] = M.encodePoolEntry(e)
+			n = n + 1
+		end
+	end
+	return n
+end
 
 function M.newPool(nowMs)
 	return { first = nowMs or 0, v = {} }
@@ -293,6 +339,10 @@ end
 function M.addPool(pool, nowMs, dtMs, v, rcPerYear, cond, yearMs, windowMs)
 	pool.v = pool.v or {}
 	local e = pool.v[v]
+	if type(e) == "string" then   -- the vehicle returns: unpack for good
+		e = decodePoolEntry(e)
+		pool.v[v] = e
+	end
 	if e == nil then
 		e = { t0 = nowMs - dtMs, t1 = nowMs, s = 0, fee = 0, gfee = 0, ffee = 0, c0 = cond }
 		pool.v[v] = e
@@ -323,7 +373,8 @@ function M.windowPool(pool, nowMs, windowMs)
 	local out = {}
 	if not pool or type(pool.v) ~= "table" then return out, 0 end
 	local from = nowMs - windowMs
-	for v, e in pairs(pool.v) do
+	for v, x in pairs(pool.v) do
+		local e = decodePoolEntry(x)
 		if type(e) == "table" and e.t1 ~= nil and e.t1 > from then
 			local w = 1
 			if e.t0 < from then
@@ -346,7 +397,8 @@ function M.prunePool(pool, nowMs, windowMs)
 	if not pool or type(pool.v) ~= "table" then return n end
 	local from = nowMs - windowMs
 	for v, e in pairs(pool.v) do
-		if type(e) ~= "table" or e.t1 == nil or e.t1 <= from then
+		local t1 = poolT1(e)
+		if t1 == nil or t1 <= from then
 			pool.v[v] = nil
 			n = n + 1
 		end

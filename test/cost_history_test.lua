@@ -311,6 +311,42 @@ check("prune removes expired entries", M.prunePool(pr2, 40000, 10000) == 1 and n
 check("prune keeps live entries", M.prunePool(pr4, 601000, Y) == 0 and pr4.v[7] ~= nil)
 check("empty pool ring", next((M.windowPool(M.newPool(0), 0, Y))) == nil and select(2, M.windowPool(nil, 0, Y)) == 0)
 
+-- packed pool entries (0.6.3): entries of vehicles that left the pool are
+-- stored as one string (9 state elements -> 1); active ones stay tables
+local pp = M.newPool(0)
+for t = 3000, 9000, 3000 do M.addPool(pp, t, 3000, 7, 1461000, 0.5 + t / 100000, Y, Y) end   -- left at 9000
+for t = 3000, 30000, 3000 do M.addPool(pp, t, 3000, 8, 1461000, nil, Y, Y) end              -- still in the pool
+local before7 = M.windowPool(pp, 30000, Y)[7]
+local nPacked = M.packPool(pp, 30000, M.GAP_MS)
+check("pack: only the idle entry is packed", nPacked == 1 and type(pp.v[7]) == "string" and type(pp.v[8]) == "table")
+check("pack: packing twice packs nothing more", M.packPool(pp, 30000, M.GAP_MS) == 0)
+local after7 = M.windowPool(pp, 30000, Y)[7]
+near("packed entry: same seconds", after7.s, before7.s, 1e-9)
+near("packed entry: same fee", after7.fee, before7.fee, 1e-9)
+near("packed entry: same good fee", after7.gfee, before7.gfee, 1e-9)
+near("packed entry: entry condition", after7.c0, before7.c0, 1e-12)
+near("packed entry: exit condition", after7.c1, before7.c1, 1e-12)
+check("packed entry without condition keeps nil", (function()
+	M.packPool(pp, 60000, M.GAP_MS)
+	local e = M.windowPool(pp, 60000, Y)[8]
+	return type(pp.v[8]) == "string" and e.c0 == nil and e.c1 == nil and e.s == 30
+end)())
+M.addPool(pp, 63000, 3000, 7, 1461000, 0.9, Y, Y)                                         -- vehicle 7 returns
+check("a returning vehicle's entry is a table again", type(pp.v[7]) == "table")
+near("... and continues its seconds", M.windowPool(pp, 63000, Y)[7].s, 12, 1e-9)
+near("... with a new visit's entry condition", M.windowPool(pp, 63000, Y)[7].c0, 0.9, 1e-12)
+check("prune reads packed entries", M.prunePool(pp, 70000 + 1, 40000) == 1 and pp.v[8] == nil and pp.v[7] ~= nil)
+
+-- 0.6.3: the static recheck needs no stored check time: "due since the
+-- previous sample" = phasedDue(now - dt, now, ...), once per period per vehicle
+local dueOnce = true
+for id = 25000, 25509 do
+	local n = 0
+	for now = SMP, PER, SMP do if M.phasedDue(now - SMP, now, PER, id) then n = n + 1 end end
+	if n ~= 1 then dueOnce = false end
+end
+check("phased from the previous sample time: exactly once per period", dueOnce)
+
 -- income buckets: one packed string per bucket with integer keys (cargo × 4 + field)
 local ir = M.newRing(0)
 M.addIncome(ir, 1000, 3, 100, true)
